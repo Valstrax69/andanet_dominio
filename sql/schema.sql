@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS predicciones (
     estado_llm     TEXT DEFAULT 'pendiente',
     motivo_llm     TEXT,             -- por que no hay texto, cuando quedo degradado
     latencia_llm_ms INTEGER,
+    latencia_ms    INTEGER,          -- lo que tardo POST /api/predict, para el p50 y p95
+    resultado      TEXT,             -- respondida, derivada, error_ia o humano
     creado_en      TIMESTAMPTZ DEFAULT now()
 );
 
@@ -59,6 +61,11 @@ ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS respuesta_llm TEXT;
 ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS estado_llm TEXT DEFAULT 'pendiente';
 ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS motivo_llm TEXT;
 ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS latencia_llm_ms INTEGER;
+ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS latencia_ms INTEGER;
+ALTER TABLE predicciones ADD COLUMN IF NOT EXISTS resultado TEXT;
+
+-- La vista de metricas filtra por hora sobre las ultimas 24 h (EFT 2.3).
+CREATE INDEX IF NOT EXISTS idx_predicciones_creado ON predicciones (creado_en);
 
 CREATE INDEX IF NOT EXISTS idx_tickets_cliente ON tickets (cliente_id);
 CREATE INDEX IF NOT EXISTS idx_faq_intencion ON faq (intencion);
