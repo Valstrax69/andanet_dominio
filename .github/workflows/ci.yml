@@ -7,7 +7,7 @@ on:
     branches: [dev, main]
   push:
     branches: [main]
-    tags: ["ep2", "ep3"]
+    tags: ["ep2", "ep3", "eft"]
  
 jobs:
   build:
@@ -68,3 +68,36 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
  
+  # Tercera etapa: el despliegue a la EC2. El enunciado de la EFT (2.4) pide que
+  # el pipeline tenga build, test y deploy visibles, y que el despliegue NO se
+  # haga a mano. Entra por SSH y le pide a Compose que baje las imagenes recien
+  # publicadas y recree solo los servicios de este repositorio.
+  deploy:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comprobar que hay credenciales de despliegue
+        id: cred
+        run: |
+          if [ -z "${{ secrets.EC2_HOST }}" ] || [ -z "${{ secrets.EC2_PATH }}" ]; then
+            echo "listo=no" >> $GITHUB_OUTPUT
+            echo "::warning::Faltan EC2_HOST o EC2_PATH: se omite el despliegue"
+          else
+            echo "listo=si" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Desplegar dominio y worker en la EC2
+        if: steps.cred.outputs.listo == 'si'
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            cd ${{ secrets.EC2_PATH }}
+            docker compose pull dominio worker carga
+            docker compose up -d --no-deps dominio worker
+            docker compose up -d --no-deps --force-recreate carga
+            docker compose ps

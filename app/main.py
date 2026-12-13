@@ -5,6 +5,7 @@ Microservicio de dominio - logica del asistente ANDA.
   POST /api/chat                el endpoint que usa el front
   POST /api/predict             el mismo, con el nombre que pide el enunciado
   GET  /api/respuesta/{id}                el texto del LLM, cuando ya llego
+  GET  /api/metricas            uso, disponibilidad, latencia y errores (EFT 2.3)
   GET  /interno/predicciones/{id}/llm     el worker pregunta el estado
   PUT  /interno/predicciones/{id}/llm     el worker entrega el texto
 
@@ -31,12 +32,13 @@ IA, nunca el que escribio el cliente: ningun dato personal sale hacia NVIDIA.
 import json
 import os
 import re
+import time
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from app import cola
+from app import cola, metricas
 from app.db import conectar, db_viva
 from app.plantillas import DERIVACION, PLANTILLAS, buscar_respuesta
 from app.seguridad import LIMITE_POR_MINUTO, autenticacion_activa, requiere_clave
@@ -106,20 +108,27 @@ def pedir_intencion(texto):
     return None
 
 
-def guardar_prediccion(pred, derivada, estado_llm):
+def guardar_prediccion(pred, derivada, estado_llm, resultado, latencia_ms):
     """Devuelve el id de la fila, o None si la base no esta disponible.
 
     El registro no debe tumbar la respuesta al cliente, por eso la excepcion se
     absorbe: se pierde la trazabilidad de esa consulta, no la atencion.
+
+    pred es None cuando no hubo clasificacion: el cliente pidio un humano, o la
+    IA no respondio. Esas dos tambien se guardan, porque si no la tasa de error
+    de la vista de metricas daria siempre cero (EFT 2.3).
     """
+    pred = pred or {}
     try:
         with conectar() as conn:
             fila = conn.execute(
                 "INSERT INTO predicciones "
-                "(texto_entrada, intencion, confianza, modelo_version, derivada, estado_llm) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                "(texto_entrada, intencion, confianza, modelo_version, derivada, "
+                " estado_llm, resultado, latencia_ms) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (pred.get("entrada_enmascarada", ""), pred.get("intencion"),
-                 pred.get("confianza"), pred.get("modelo_version"), derivada, estado_llm),
+                 pred.get("confianza"), pred.get("modelo_version"), derivada,
+                 estado_llm, resultado, latencia_ms),
             ).fetchone()
             conn.commit()
             return fila[0]
@@ -163,16 +172,27 @@ def health():
 @app.post("/api/chat", dependencies=[Depends(requiere_clave)])
 @app.post("/api/predict", dependencies=[Depends(requiere_clave)])
 def chat(m: Mensaje):
+    # El cronometro parte aqui y para al devolver: es la latencia que mide el
+    # p95 de la vista de metricas, y la que compara con los 3 s de RNF1.
+    inicio = time.perf_counter()
+
+    def transcurrido():
+        return int((time.perf_counter() - inicio) * 1000)
+
     # 1. El cliente pide un humano (RNF11)
     if quiere_humano(m.texto):
-        return {"id": None, "intencion": None, "confianza": None, "derivar": True,
+        id_prediccion = guardar_prediccion(None, True, "no_aplica",
+                                           metricas.HUMANO, transcurrido())
+        return {"id": id_prediccion, "intencion": None, "confianza": None, "derivar": True,
                 "respuesta": DERIVACION, "modelo_version": None,
                 "estado_llm": "no_aplica", "motor": None}
 
     # 2. La intencion la da el micro de IA (SageMaker en EP3)
     pred = pedir_intencion(m.texto)
     if pred is None:
-        return {"id": None, "intencion": None, "confianza": None, "derivar": True,
+        id_prediccion = guardar_prediccion(None, True, "no_aplica",
+                                           metricas.ERROR_IA, transcurrido())
+        return {"id": id_prediccion, "intencion": None, "confianza": None, "derivar": True,
                 "respuesta": "No puedo procesar tu consulta en este momento. " + DERIVACION,
                 "modelo_version": None, "estado_llm": "no_aplica", "motor": None}
 
@@ -193,7 +213,9 @@ def chat(m: Mensaje):
             respuesta = buscar_respuesta(conn, intencion)
 
     # 5. El LLM redacta despues, solo cuando hay algo que redactar
-    id_prediccion = guardar_prediccion(pred, derivar, "pendiente")
+    id_prediccion = guardar_prediccion(
+        pred, derivar, "pendiente",
+        metricas.DERIVADA if derivar else metricas.RESPONDIDA, transcurrido())
     if derivar:
         estado_llm = "no_aplica"
     else:
@@ -216,6 +238,16 @@ def _marcar_estado(id_prediccion, estado):
             conn.commit()
     except Exception:
         pass
+
+
+@app.get("/api/metricas", dependencies=[Depends(requiere_clave)])
+def ver_metricas():
+    """Uso, disponibilidad, latencia, errores, modelo y metricas del caso.
+
+    Pide clave como el resto de la API publica: el docente la comprueba con la
+    del anexo C. Los numeros salen de la base y del estado de cada pieza.
+    """
+    return metricas.todo()
 
 
 @app.get("/api/respuesta/{id_prediccion}", dependencies=[Depends(requiere_clave)])
